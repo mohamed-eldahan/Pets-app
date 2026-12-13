@@ -1,0 +1,9 @@
+# Streamlit Community Cloud installs this file as-is.
+# The extra index is the CPU-only torch wheel index: the default PyPI torch wheel
+# drags in ~2 GB of CUDA libraries this app never uses.
+--extra-index-url https://download.pytorch.org/whl/cpu
+
+streamlit==1.65.0
+torch==2.14.1+cpu
+torchvision==0.29.2+cpu
+pillow==12.3.0
