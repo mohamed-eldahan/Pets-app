@@ -7,6 +7,13 @@ runs in this one process: no API, no second server.
 
 from __future__ import annotations
 
+import http.client
+import os
+import socket
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 import streamlit as st
@@ -61,6 +68,22 @@ NUM_CLASSES = len(CLASS_NAMES)
 
 MODELS_DIR = Path(__file__).resolve().parent / "models"
 
+# --------------------------------------------------------------------------- #
+# The one line to edit: where the weights come from
+# --------------------------------------------------------------------------- #
+# Paste the direct URL of the GitHub Release asset for
+# `vgg16_pets_stage1_best.pth` between the quotes and nothing else in this file has
+# to change. It should look like
+#   https://github.com/<user>/<repo>/releases/download/<tag>/vgg16_pets_stage1_best.pth
+# Left empty, the app behaves exactly as it always has: it only looks in `models/`
+# and never touches the network.
+WEIGHTS_URL = "https://github.com/mohamed-eldahan/Pets-app/releases/download/v1/vgg16_pets_stage1_best.pth"
+
+# Used only if the link carries no file name of its own.
+DEFAULT_WEIGHTS_NAME = "vgg16_pets_stage1_best.pth"
+DOWNLOAD_TIMEOUT_SECONDS = 60
+DOWNLOAD_CHUNK_BYTES = 1024 * 1024
+
 # The notebook's evaluation pipeline, step for step: shorter side to 256, centre crop to
 # 224, ImageNet normalisation. Resize-then-crop copes with any aspect ratio, so a phone
 # photo goes through the same steps as an Oxford Pets test image.
@@ -82,6 +105,210 @@ CHECKPOINT_HINT = (
 
 class CheckpointError(Exception):
     """A problem with the checkpoint file. The message is shown to the user as it is."""
+
+
+class WeightsDownloadError(Exception):
+    """A problem fetching the weights over the network. Shown to the user as it is."""
+
+
+# --------------------------------------------------------------------------- #
+# Downloading the weights once, when the repo cannot hold them
+# --------------------------------------------------------------------------- #
+
+
+def _human_size(num_bytes: float) -> str:
+    megabytes = num_bytes / (1024 * 1024)
+    if megabytes >= 1024:
+        return f"{megabytes / 1024:.1f} GB"
+    if megabytes >= 10:
+        return f"{megabytes:.0f} MB"
+    return f"{megabytes:.1f} MB"
+
+
+def _download_filename(url: str) -> str:
+    """The name the download is saved under, always ending in `.pth` or `.pt`."""
+    name = urllib.parse.unquote(Path(urllib.parse.urlparse(url).path).name)
+    if name.lower().endswith((".pth", ".pt")) and len(name) > 4 and "\\" not in name:
+        return name
+    return DEFAULT_WEIGHTS_NAME
+
+
+def _looks_like_a_torch_file(prefix: bytes) -> bool:
+    """True when the first bytes could start a `torch.save` file.
+
+    torch writes a zip archive (`PK\\x03\\x04`); very old checkpoints are a bare pickle
+    stream, whose first byte is 0x80. An HTML page or an error message starts with
+    neither, which is how a wrong link gets caught before torch ever reads the file.
+    """
+    return prefix.startswith(b"PK\x03\x04") or (bool(prefix) and prefix[0] == 0x80)
+
+
+def _draw_download_progress(bar, status, received: int, total: int) -> None:
+    if total:
+        fraction = min(received / total, 1.0)
+        bar.progress(
+            fraction,
+            text=(
+                f"Downloading the weights: {_human_size(received)} of "
+                f"{_human_size(total)} ({fraction:.0%})"
+            ),
+        )
+    else:
+        bar.progress(0.0, text="Downloading the weights")
+        status.caption(f"{_human_size(received)} received so far.")
+
+
+def download_weights(url: str, models_dir: Path = MODELS_DIR) -> Path:
+    """Fetch the checkpoint into `models/` and return its path.
+
+    The bytes land in a `.part` file and get their real name only once the transfer is
+    complete and the file starts like a checkpoint, so a half-written file can never be
+    picked up as one.
+    """
+    url = url.strip()
+    filename = _download_filename(url)
+    final = models_dir / filename
+    partial = models_dir / (filename + ".part")
+    host = urllib.parse.urlparse(url).netloc or url
+
+    if final.is_file() and final.stat().st_size > 0:
+        return final  # another session finished this download while this one started
+
+    try:
+        models_dir.mkdir(parents=True, exist_ok=True)
+        partial.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise WeightsDownloadError(
+            f"The app cannot write to `models/` ({exc.strerror or exc}), so the weights "
+            "cannot be downloaded. That folder has to be writable inside the container."
+        ) from exc
+
+    note = st.empty()
+    note.caption(
+        "First load only: the app is downloading its weights once and keeping them in "
+        "`models/` for the life of this container, so reloads and reruns reuse the file."
+    )
+    bar = st.progress(0.0, text=f"Connecting to {host}")
+    status = st.empty()
+
+    try:
+        written = _fetch_checkpoint(url, partial, final, host, bar, status)
+    except WeightsDownloadError:
+        # Nothing is downloading any more, so take the progress display away with it.
+        note.empty()
+        bar.empty()
+        status.empty()
+        raise
+
+    note.caption(
+        "First load only: the weights were downloaded once and saved in `models/`, so "
+        "reloads and reruns reuse the file until this container restarts."
+    )
+    bar.progress(1.0, text=f"Downloaded {_human_size(written)}")
+    status.caption(f"Saved as `models/{filename}`.")
+    return final
+
+
+def _fetch_checkpoint(url: str, partial: Path, final: Path, host: str, bar, status) -> int:
+    """Stream the URL into `partial`, check it, then move it to `final`.
+
+    Returns the size in bytes. Every failure raises `WeightsDownloadError` with a
+    sentence for the page and leaves no `.part` file behind.
+    """
+    request = urllib.request.Request(url, headers={"User-Agent": "pets-streamlit/1.0"})
+    received = 0
+    total = 0
+    last_drawn = 0.0
+    try:
+        with urllib.request.urlopen(request, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response:
+            total = int(response.headers.get("Content-Length") or 0)
+            try:
+                with open(partial, "wb") as out:
+                    while True:
+                        chunk = response.read(DOWNLOAD_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        received += len(chunk)
+                        now = time.monotonic()
+                        if now - last_drawn >= 0.4:
+                            last_drawn = now
+                            _draw_download_progress(bar, status, received, total)
+            except OSError as exc:
+                raise WeightsDownloadError(
+                    "The weights download could not be saved to `models/` "
+                    f"({exc.strerror or exc}). The container may be out of disk space, "
+                    "or the app folder may be read-only."
+                ) from exc
+    except urllib.error.HTTPError as exc:
+        partial.unlink(missing_ok=True)
+        raise WeightsDownloadError(
+            f"The weights download failed: {host} answered HTTP {exc.code} "
+            f"{exc.reason}. A 404 means the release asset is gone or WEIGHTS_URL points "
+            f"at the release page instead of the file. The link used was {url}."
+        ) from exc
+    except http.client.IncompleteRead as exc:
+        partial.unlink(missing_ok=True)
+        raise WeightsDownloadError(
+            "The weights download stopped early: the connection closed before the file "
+            f"was complete ({len(exc.partial)} bytes in the last read). The partial file "
+            "was deleted, so nothing incomplete is left in `models/`. Reload the page to "
+            "try again."
+        ) from exc
+    except (urllib.error.URLError, http.client.HTTPException, socket.timeout, TimeoutError) as exc:
+        partial.unlink(missing_ok=True)
+        reason = getattr(exc, "reason", exc)
+        raise WeightsDownloadError(
+            f"The weights download failed: the app could not fetch {url} "
+            f"({type(exc).__name__}: {reason}). That is a network problem on the "
+            "container, not something in the app; reload the page to try again."
+        ) from exc
+
+    written = partial.stat().st_size if partial.exists() else 0
+    if written == 0:
+        partial.unlink(missing_ok=True)
+        raise WeightsDownloadError(
+            f"The weights download failed: {host} answered but sent no data. Reload the "
+            "page to try again."
+        )
+    if total and written < total:
+        partial.unlink(missing_ok=True)
+        raise WeightsDownloadError(
+            "The weights download stopped early: "
+            f"{_human_size(written)} of the {_human_size(total)} the server announced "
+            "arrived. The partial file was deleted, so nothing incomplete is left in "
+            "`models/`. Reload the page to try again."
+        )
+
+    with open(partial, "rb") as handle:
+        prefix = handle.read(4)
+    if not _looks_like_a_torch_file(prefix):
+        partial.unlink(missing_ok=True)
+        raise WeightsDownloadError(
+            "The download finished, but the file is not a PyTorch checkpoint: it starts "
+            "with text rather than the bytes torch writes. WEIGHTS_URL most likely "
+            "points at the GitHub release page, or at an error page, instead of the "
+            "asset itself. Use the asset's direct link, the one ending in `.pth`. The "
+            "file was deleted."
+        )
+
+    if final.is_file() and final.stat().st_size > 0:
+        # Another session finished the same download while this one was running.
+        partial.unlink(missing_ok=True)
+        return written
+
+    try:
+        os.replace(partial, final)
+    except OSError as exc:
+        partial.unlink(missing_ok=True)
+        raise WeightsDownloadError(
+            "The weights downloaded but could not be moved into `models/` "
+            f"({exc.strerror or exc})."
+        ) from exc
+
+    return written
 
 
 # --------------------------------------------------------------------------- #
@@ -251,7 +478,11 @@ def load_checkpoint(path: Path):
 
 
 def find_checkpoint(models_dir: Path = MODELS_DIR):
-    """Return the checkpoint to use: the newest .pth/.pt in models/, or None."""
+    """Return the checkpoint to use: the newest .pth/.pt in models/, or None.
+
+    A download still in flight is written as `<name>.part`, so it is never returned
+    here and can never be loaded half-written.
+    """
     if not models_dir.is_dir():
         return None
     candidates = [
@@ -351,6 +582,17 @@ def main() -> None:
     )
 
     checkpoint = find_checkpoint()
+    downloaded_now = False
+    if checkpoint is None and WEIGHTS_URL.strip():
+        try:
+            checkpoint = download_weights(WEIGHTS_URL)
+            downloaded_now = True
+        except WeightsDownloadError as exc:
+            st.error(str(exc))
+            with st.expander("About this model"):
+                about()
+            st.stop()
+
     if checkpoint is None:
         st.warning(
             "No checkpoint is loaded, so the model is not ready to predict. "
@@ -376,7 +618,19 @@ def main() -> None:
     try:
         model, description = cached_model(str(checkpoint), checkpoint.stat().st_mtime)
     except CheckpointError as exc:
-        st.error(str(exc))
+        message = str(exc)
+        if downloaded_now:
+            # A bad download must not become the file every later rerun loads.
+            try:
+                checkpoint.unlink()
+            except OSError:
+                pass
+            else:
+                message += (
+                    " The file that was just downloaded has been deleted, so reloading "
+                    "the page fetches it again instead of reusing a bad copy."
+                )
+        st.error(message)
         st.caption(f"File: `models/{checkpoint.name}`")
         with st.expander("About this model"):
             about()
